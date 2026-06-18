@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#04060f">
+<title>중력 웹스윙 — Gravity Swing</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { width:100%; height:100%; overflow:hidden; background:#04060f; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  #wrap { position:fixed; inset:0; }
+  canvas { display:block; width:100%; height:100%; background:#04060f; touch-action:none; }
+
+  #hud {
+    position:absolute; top:max(10px, env(safe-area-inset-top)); left:14px; right:14px;
+    display:flex; justify-content:space-between; gap:8px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:14px;
+    color:#cfe3ff; pointer-events:none; text-shadow:0 1px 3px rgba(0,0,0,0.6);
+  }
+  #hud b { font-weight:600; }
+  #dist { color:#7fd8ff; } #fuel { color:#ffcf6b; } #best { color:#9fffd0; }
+
+  #joy {
+    position:absolute; bottom:max(28px, env(safe-area-inset-bottom)); left:28px;
+    width:104px; height:104px; border-radius:50%;
+    background:rgba(120,160,255,0.10); border:1.5px solid rgba(140,180,255,0.35);
+    touch-action:none;
+  }
+  #stick {
+    position:absolute; left:50%; top:50%; width:44px; height:44px; margin:-22px 0 0 -22px;
+    border-radius:50%; background:rgba(150,190,255,0.55); border:1px solid rgba(200,220,255,0.7);
+  }
+
+  .overlay {
+    position:absolute; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; text-align:center;
+    background:rgba(4,6,15,0.85); color:#dfe9ff; padding:0 28px;
+  }
+  .overlay h1 { font-size:26px; font-weight:600; margin-bottom:6px; letter-spacing:0.5px; }
+  .overlay h2 { font-size:20px; font-weight:600; margin-bottom:10px; }
+  .overlay p { font-size:14px; color:#9fb3d8; line-height:1.7; margin-bottom:20px; max-width:340px; }
+  .overlay .seed { font-family:ui-monospace,monospace; font-size:13px; color:#7fd8ff; margin-bottom:18px; }
+  .btn {
+    display:inline-block; padding:12px 26px; font-size:16px; font-weight:500;
+    border-radius:10px; background:rgba(120,170,255,0.18);
+    border:1px solid rgba(150,190,255,0.5); color:#dfe9ff; cursor:pointer;
+    margin:5px; user-select:none;
+  }
+  .btn:active { transform:scale(0.97); }
+  .btn.sec { background:rgba(255,255,255,0.06); border-color:rgba(180,200,255,0.3); font-size:14px; padding:10px 20px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
+  #toast {
+    position:absolute; left:50%; bottom:120px; transform:translateX(-50%);
+    background:rgba(20,30,55,0.95); color:#cfe3ff; font-size:13px;
+    padding:10px 18px; border-radius:20px; border:1px solid rgba(140,180,255,0.3);
+    opacity:0; transition:opacity 0.3s; pointer-events:none; white-space:nowrap;
+  }
+  #toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+
+  <div id="hud">
+    <div>거리 <b id="dist">0</b> m</div>
+    <div>연료 <b id="fuel">100</b></div>
+    <div>최고 <b id="best">0</b></div>
+  </div>
+
+  <div id="joy"><div id="stick"></div></div>
+
+  <div id="overlay" class="overlay">
+    <h1>중력 웹스윙</h1>
+    <p>조이스틱을 끌어 부스터를 발사하세요.<br>(PC에서는 방향키 또는 WASD)<br>행성 중력으로 휘어 돌며 연료를 아끼면<br>더 멀리 날아갈 수 있습니다.</p>
+    <div class="seed" id="seedLabel"></div>
+    <button class="btn" id="startbtn">시작</button>
+    <div class="row">
+      <button class="btn sec" id="newseed">새 코스</button>
+      <button class="btn sec" id="copyseed">코스 공유</button>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+</div>
+
+<script>
+(function(){
+  const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+  let W = 380, H = 240, DPR = 1;
+
+  const distEl=document.getElementById('dist'), fuelEl=document.getElementById('fuel'), bestEl=document.getElementById('best');
+  const overlay=document.getElementById('overlay');
+  const ovTitle=overlay.querySelector('h1'), ovText=overlay.querySelector('p'), seedLabel=document.getElementById('seedLabel');
+  const startbtn=document.getElementById('startbtn'), newseedBtn=document.getElementById('newseed'), copyseedBtn=document.getElementById('copyseed');
+  const joy=document.getElementById('joy'), stick=document.getElementById('stick');
+  const toast=document.getElementById('toast');
+
+  // ---- responsive canvas ----
+  function resize(){
+    DPR = Math.min(window.devicePixelRatio||1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W*DPR; cv.height = H*DPR;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---- seeded RNG (mulberry32) so a course is reproducible/shareable ----
+  let seed = 0, rngState = 0;
+  function strToSeed(s){ let h=2166136261>>>0; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
+  function srand(){ rngState=(rngState+0x6D2B79F5)|0; let t=Math.imul(rngState^(rngState>>>15),1|rngState); t=(t+Math.imul(t^(t>>>7),61|t))^t; return ((t^(t>>>14))>>>0)/4294967296; }
+  function rand(a,b){ return a+srand()*(b-a); }
+  function resetRng(){ rngState = seed|0; }
+
+  let best = +(localStorage.getItem('gsw_best')||0);
+  bestEl.textContent = best;
+  let state='menu';
+  let ship=null, cam=0, planets=[], stars=[], fuel=100, thrustVec={x:0,y:0,active:false}, particles=[], runActive=false, lastRunDist=0;
+
+  const G = 260, THRUST = 520, FUEL_BURN = 0, SHIP_R = 6;
+  const SAFE_X = 520;
+  const palette=['#3c7bd8','#1d9e75','#d85a30','#b75ad8','#d4537e','#ef9f27'];
+
+  function diff(x){ return Math.min(1,(x/10)/3000); }
+
+  // planets are generated deterministically by index from the seed,
+  // so the same seed always yields the same course.
+  function makePlanetAt(index, x){
+    const t=diff(x);
+    const r = rand(22,32) + t*rand(30,48);
+    return {
+      x, y:rand(60,Math.max(70,H-60)),
+      r, mass:r*r*0.9,
+      color:palette[(srand()*palette.length)|0],
+      field:2.6 - t*1.4,
+      idx:index
+    };
+  }
+
+  function reset(){
+    resetRng();
+    ship={x:70,y:H/2,vx:140,vy:0};
+    cam=0; fuel=100; runActive=true; particles=[];
+    stars=[]; for(let i=0;i<90;i++) stars.push({x:rand(0,W*4),y:rand(0,H),z:rand(0.3,1)});
+    planets=[]; let px=SAFE_X, idx=0;
+    while(px < W*3){ planets.push(makePlanetAt(idx++, px)); px+=rand(180,240)-diff(px)*25; }
+    nextIdx=idx; nextX=px;
+    thrustVec={x:0,y:0,active:false};
+  }
+  let nextIdx=0, nextX=0;
+
+  function spawnAhead(){
+    while(nextX < cam + W*2.6){
+      planets.push(makePlanetAt(nextIdx++, nextX));
+      nextX += rand(180,240) - diff(nextX)*25;
+    }
+    planets = planets.filter(p=>p.x > cam-160);
+  }
+
+  // ---- joystick ----
+  let joyActive=false, joyId=null, joyCx=0, joyCy=0;
+  function joyStart(e){
+    const t=e.changedTouches?e.changedTouches[0]:e;
+    const r=joy.getBoundingClientRect(); joyCx=r.left+r.width/2; joyCy=r.top+r.height/2;
+    joyActive=true; if(e.changedTouches) joyId=t.identifier; joyMove(e);
+  }
+  function joyMove(e){
+    if(!joyActive) return; let t;
+    if(e.changedTouches){ for(const tt of e.changedTouches) if(tt.identifier===joyId) t=tt; if(!t) return; } else t=e;
+    let dx=t.clientX-joyCx, dy=t.clientY-joyCy;
+    const mag=Math.hypot(dx,dy), max=38;
+    if(mag>max){ dx=dx/mag*max; dy=dy/mag*max; }
+    stick.style.transform=`translate(${dx}px,${dy}px)`;
+    const nm=Math.min(mag,max)/max;
+    if(mag>5){ const a=Math.atan2(dy,dx); thrustVec.x=-Math.cos(a)*nm; thrustVec.y=-Math.sin(a)*nm; thrustVec.active=fuel>0; }
+    else thrustVec.active=false;
+    if(e.preventDefault) e.preventDefault();
+  }
+  function joyEnd(e){
+    if(e.changedTouches){ let f=false; for(const tt of e.changedTouches) if(tt.identifier===joyId) f=true; if(!f) return; }
+    joyActive=false; thrustVec.active=false; stick.style.transform='translate(0,0)';
+  }
+  joy.addEventListener('touchstart',joyStart,{passive:false});
+  joy.addEventListener('touchmove',joyMove,{passive:false});
+  joy.addEventListener('touchend',joyEnd); joy.addEventListener('touchcancel',joyEnd);
+  joy.addEventListener('mousedown',joyStart);
+  window.addEventListener('mousemove',joyMove); window.addEventListener('mouseup',joyEnd);
+
+  // ---- keyboard (arrows / WASD) ----
+  const keys={up:false,down:false,left:false,right:false};
+  function keyMap(code){
+    if(code==='ArrowUp'||code==='KeyW') return 'up';
+    if(code==='ArrowDown'||code==='KeyS') return 'down';
+    if(code==='ArrowLeft'||code==='KeyA') return 'left';
+    if(code==='ArrowRight'||code==='KeyD') return 'right';
+    return null;
+  }
+  window.addEventListener('keydown',(e)=>{
+    const k=keyMap(e.code);
+    if(k){ keys[k]=true; e.preventDefault(); }
+    else if((e.code==='Space'||e.code==='Enter') && state!=='play'){ startGame(); e.preventDefault(); }
+  });
+  window.addEventListener('keyup',(e)=>{ const k=keyMap(e.code); if(k){ keys[k]=false; e.preventDefault(); } });
+  // each frame, fold key state into thrustVec (joystick takes priority if active)
+  function applyKeys(){
+    if(joyActive) return; // don't override an active joystick drag
+    let dx=(keys.right?1:0)-(keys.left?1:0);
+    let dy=(keys.down?1:0)-(keys.up?1:0);
+    if(dx||dy){
+      const m=Math.hypot(dx,dy);
+      thrustVec.x=dx/m; thrustVec.y=dy/m; thrustVec.active=fuel>0;
+    } else if(!joyActive){
+      thrustVec.active=false;
+    }
+  }
+
+  // ---- seed UI ----
+  function seedToText(s){ return (s>>>0).toString(36).toUpperCase().slice(0,6).padStart(6,'0'); }
+  function applySeedFromText(txt){ seed = strToSeed(txt.toUpperCase()); seedLabel.textContent = '코스 #' + seedToText(seed); }
+  function newSeed(){ seed = (Math.random()*4294967296)>>>0; seedLabel.textContent = '코스 #' + seedToText(seed); }
+
+  // load seed from URL (?c=XXXXXX) for shared courses
+  (function initSeed(){
+    const u = new URL(location.href);
+    const c = u.searchParams.get('c');
+    if(c){ applySeedFromText(c); } else { newSeed(); }
+  })();
+
+  function showToast(msg){ toast.textContent=msg; toast.classList.add('show'); setTimeout(()=>toast.classList.remove('show'),1600); }
+
+  function shareCourse(){
+    const code = seedToText(seed);
+    const url = location.origin + location.pathname + '?c=' + code;
+    const text = `중력 웹스윙 코스 #${code} 도전! 내 기록 ${lastRunDist}m\n${url}`;
+    if(navigator.share){ navigator.share({title:'중력 웹스윙', text:text, url:url}).catch(()=>{}); }
+    else { navigator.clipboard.writeText(text).then(()=>showToast('링크가 복사되었습니다')).catch(()=>showToast(url)); }
+  }
+  copyseedBtn.addEventListener('click', shareCourse);
+  newseedBtn.addEventListener('click', ()=>{ newSeed(); showToast('새 코스가 생성됐습니다'); });
+
+  function startGame(){ overlay.style.display='none'; reset(); state='play'; }
+  startbtn.addEventListener('click', startGame);
+
+  function gameOver(){
+    runActive=false; state='over';
+    const d=Math.round(cam/10+ship.x/10); lastRunDist=d;
+    if(d>best){ best=d; bestEl.textContent=best; localStorage.setItem('gsw_best',best); }
+    ovTitle.textContent='추락! ' + d + ' m';
+    ovText.innerHTML = `최고 기록 <b style="color:#9fffd0">${best}m</b><br>같은 코스 #${seedToText(seed)}에서 다시 도전하거나<br>친구에게 코스를 공유해 경쟁해보세요.`;
+    seedLabel.textContent = '코스 #' + seedToText(seed);
+    startbtn.textContent='다시 시작';
+    overlay.style.display='flex';
+  }
+
+  let last=performance.now();
+  function loop(now){
+    let dt=(now-last)/1000; last=now; if(dt>0.05) dt=0.05;
+    if(state==='play'&&runActive){
+      applyKeys();
+      if(thrustVec.active&&fuel>0){
+        ship.vx+=thrustVec.x*THRUST*dt; ship.vy+=thrustVec.y*THRUST*dt;
+        fuel-=FUEL_BURN*dt; if(fuel<0) fuel=0;
+        if(Math.random()<0.8) particles.push({x:ship.x-cam,y:ship.y,vx:-thrustVec.x*120+(Math.random()*40-20),vy:-thrustVec.y*120+(Math.random()*40-20),life:0.5});
+      }
+      for(const p of planets){
+        const dx=p.x-ship.x, dy=p.y-ship.y, d2=dx*dx+dy*dy, d=Math.sqrt(d2)||1;
+        if(d<p.r){ gameOver(); break; }
+        const reach=p.r*p.field*2.2;
+        if(d<reach){
+          // reversed window: 1 at the field edge, 0 at the surface —
+          // gravity is STRONGEST far out and eases off as you near the planet
+          const win=Math.max(0,Math.min(1,(d-p.r)/(reach-p.r)));
+          // force scales linearly with speed: faster ships bend LESS (turn radius
+          // grows with speed), so slow drifting is heavily steered, fast dashes punch through
+          const spd=Math.sqrt(ship.vx*ship.vx+ship.vy*ship.vy);
+          const f = G*p.mass/(d+120) * win * spd/300;
+          ship.vx += dx/d*f*dt;
+          ship.vy += dy/d*f*dt;
+        }
+      }
+      ship.x+=ship.vx*dt; ship.y+=ship.vy*dt;
+      cam=ship.x-W*0.28;
+      if(ship.y<-60||ship.y>H+60) gameOver();
+      spawnAhead();
+      distEl.textContent=Math.round(cam/10+ship.x/10);
+      fuelEl.textContent = FUEL_BURN>0 ? Math.round(fuel) : '∞';
+    }
+    for(const pt of particles){ pt.x+=pt.vx*dt; pt.y+=pt.vy*dt; pt.life-=dt; }
+    particles=particles.filter(p=>p.life>0);
+    draw(); requestAnimationFrame(loop);
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,W,H); ctx.fillStyle='#04060f'; ctx.fillRect(0,0,W,H);
+    if(stars) for(const s of stars){ let sx=s.x-cam*s.z*0.5; sx=((sx%(W*4))+W*4)%(W*4); if(sx<W){ ctx.globalAlpha=s.z; ctx.fillStyle='#9fb6e0'; ctx.fillRect(sx,s.y,1.6,1.6); } }
+    ctx.globalAlpha=1;
+    if(planets) for(const p of planets){
+      const sx=p.x-cam; if(sx<-180||sx>W+180) continue;
+      const reach=p.r*p.field*2.2;
+      const grd=ctx.createRadialGradient(sx,p.y,p.r,sx,p.y,reach);
+      grd.addColorStop(0,'rgba(140,170,255,0.0)');
+      grd.addColorStop(1,'rgba(140,170,255,0.13)');
+      ctx.fillStyle=grd; ctx.beginPath(); ctx.arc(sx,p.y,reach,0,7); ctx.fill();
+      ctx.strokeStyle='rgba(160,190,255,0.22)'; ctx.beginPath(); ctx.arc(sx,p.y,reach,0,7); ctx.stroke();
+      ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(sx,p.y,p.r,0,7); ctx.fill();
+      ctx.fillStyle='rgba(255,255,255,0.12)'; ctx.beginPath(); ctx.arc(sx-p.r*0.3,p.y-p.r*0.3,p.r*0.5,0,7); ctx.fill();
+    }
+    for(const pt of particles){ ctx.globalAlpha=Math.max(0,pt.life*2); ctx.fillStyle='#ffcf6b'; ctx.fillRect(pt.x-1.5,pt.y-1.5,3,3); }
+    ctx.globalAlpha=1;
+    if(!ship||state==='menu') return;
+    const sx=ship.x-cam, sy=ship.y, ang=Math.atan2(ship.vy,ship.vx);
+    ctx.save(); ctx.translate(sx,sy); ctx.rotate(ang); ctx.fillStyle='#7fd8ff';
+    ctx.beginPath(); ctx.moveTo(SHIP_R+5,0); ctx.lineTo(-SHIP_R,-SHIP_R); ctx.lineTo(-SHIP_R*0.5,0); ctx.lineTo(-SHIP_R,SHIP_R); ctx.closePath(); ctx.fill(); ctx.restore();
+    ctx.strokeStyle='rgba(127,216,255,0.25)'; ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(sx+ship.vx*0.2,sy+ship.vy*0.2); ctx.stroke();
+  }
+
+  state='menu'; requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
